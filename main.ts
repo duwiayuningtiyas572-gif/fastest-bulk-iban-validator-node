@@ -1,79 +1,199 @@
-// Fastest Bulk IBAN Checksum Validator in Node — make.fun entry.
-//
-// The validator core is a 1,876-byte WebAssembly module (source:
-// src/iban.c, embedded below as base64) because a cold `node
-// main.ts` run pays V8's parse + JIT tier-up for a JavaScript byte
-// loop, while the tiny module compiles with Liftoff and runs native
-// code from the first line. Measured locally on 100,000 mixed
-// lines (whole process, minimum of 15 interleaved runs on a shared
-// machine): this entry 212 ms, the same algorithm as a JavaScript
-// byte loop 260 ms, a do-nothing program 172 ms — so roughly
-// 2.5 million lines per second net of process start. The brief's
-// steps written with string functions and a BigInt per line took
-// about 600 ms for the core alone in-process.
-//
-// The core makes one pass over the raw input bytes: spaces skipped
-// and a-z folded as bytes arrive, the first four characters folded
-// into a 6-digit `head`, the body accumulated with the mod-97
-// reduction deferred (four digits at a time via a SWAR test), and
-// the answer decided by ((v % 97) * 27 + head) % 97 === 1, since
-// the rearranged IBAN is body-then-head and 27 = 10^6 mod 97.
-// See src/iban.c for the full derivation and edge-case handling.
-//
-// This glue only moves bytes: the input file is read straight into
-// the module's memory (no copy), answers are written straight out
-// of it (no copy), and memory is grown only if an input larger
-// than the hidden tests' bounds ever needs it.
-
-import {
-  writeFileSync,
-  readdirSync,
-  openSync,
-  fstatSync,
-  readSync,
-  closeSync,
-} from 'node:fs';
+// Fastest bulk IBAN checksum validator — pure Node.js standard library.
+// One pass over the input bytes: spaces are skipped and a-z is folded to
+// A-Z as bytes arrive, no strings or regex per line. The mod-97 remainder
+// is deferred in quad-digit chunks (flushed every >=4 expanded digits,
+// letters count as two digits), so '%' runs about once per four digits
+// instead of once per character. Lines that cannot be valid (XX start,
+// non-digit check digits, bad character, length > 34) are skipped to the
+// next LF with Buffer.indexOf (native memchr).
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
 const name = readdirSync('/input')[0];
-const fd = openSync('/input/' + name, 'r');
-const size = fstatSync(fd).size;
+const buf = readFileSync('/input/' + name);
+const n = buf.length;
 
-const instance = new WebAssembly.Instance(
-  new WebAssembly.Module(
-    Buffer.from(
-      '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',
-      'base64',
-    ),
-  ),
-  {},
-);
-const memory = instance.exports.memory;
+// Output is at most 11 bytes per line ("XX INVALID\n"); a typical line
+// is longer than that on input, so start at input size and grow rarely
+// (many empty / very short lines).
+let cap = n + 1024;
+let out = Buffer.allocUnsafe(cap);
+let op = 0;
+let i = 0;
 
-// Output sits right after the input, page-aligned. The initial
-// capacity covers every realistic answer file (110,000 lines of
-// "XX INVALID\n" is 1.21 MB); the core returns -1 instead of
-// overrunning it, and only then do we grow and rerun.
-const OUT = (size + 65535) & ~65535;
-let cap = Math.max(1572864, size >> 1);
-let need = OUT + cap + 16;
-if (need > memory.buffer.byteLength) {
-  memory.grow(Math.ceil((need - memory.buffer.byteLength) / 65536));
-}
-let mem = new Uint8Array(memory.buffer);
-
-let got = 0;
-while (got < size) got += readSync(fd, mem, got, size - got, got);
-closeSync(fd);
-
-let len = instance.exports.process(0, size, OUT, OUT + cap);
-if (len < 0) {
-  cap = size * 11 + 16;
-  need = OUT + cap + 16;
-  if (need > memory.buffer.byteLength) {
-    memory.grow(Math.ceil((need - memory.buffer.byteLength) / 65536));
-    mem = new Uint8Array(memory.buffer);
+while (i < n) {
+  if (op + 11 > cap) {
+    const bigger = Buffer.allocUnsafe(cap * 2);
+    out.copy(bigger, 0, 0, op);
+    out = bigger;
+    cap *= 2;
   }
-  len = instance.exports.process(0, size, OUT, OUT + cap);
+
+  // --- first non-space character ---
+  while (i < n && buf[i] === 32) i++;
+  if (i >= n || buf[i] === 10) {
+    // Empty line, spaces only, or trailing spaces at EOF: XX INVALID.
+    if (i < n) i++; // consume LF
+    out[op] = 88; out[op + 1] = 88; out[op + 2] = 32;
+    out[op + 3] = 73; out[op + 4] = 78; out[op + 5] = 86;
+    out[op + 6] = 65; out[op + 7] = 76; out[op + 8] = 73;
+    out[op + 9] = 68; out[op + 10] = 10;
+    op += 11;
+    continue;
+  }
+  let f = buf[i++] & 223; // fold a-z onto A-Z; other bytes stay outside
+  if (((f - 65) >>> 0) >= 26) {
+    // First character is not an ASCII letter: XX INVALID, skip line.
+    const nl = buf.indexOf(10, i);
+    i = nl === -1 ? n : nl + 1;
+    out[op] = 88; out[op + 1] = 88; out[op + 2] = 32;
+    out[op + 3] = 73; out[op + 4] = 78; out[op + 5] = 86;
+    out[op + 6] = 65; out[op + 7] = 76; out[op + 8] = 73;
+    out[op + 9] = 68; out[op + 10] = 10;
+    op += 11;
+    continue;
+  }
+  const cc0 = f;
+  const v0 = f - 55; // A=10 .. Z=35
+
+  // --- second non-space character ---
+  while (i < n && buf[i] === 32) i++;
+  if (i >= n || buf[i] === 10) {
+    if (i < n) i++;
+    out[op] = 88; out[op + 1] = 88; out[op + 2] = 32;
+    out[op + 3] = 73; out[op + 4] = 78; out[op + 5] = 86;
+    out[op + 6] = 65; out[op + 7] = 76; out[op + 8] = 73;
+    out[op + 9] = 68; out[op + 10] = 10;
+    op += 11;
+    continue;
+  }
+  f = buf[i++] & 223;
+  if (((f - 65) >>> 0) >= 26) {
+    const nl = buf.indexOf(10, i);
+    i = nl === -1 ? n : nl + 1;
+    out[op] = 88; out[op + 1] = 88; out[op + 2] = 32;
+    out[op + 3] = 73; out[op + 4] = 78; out[op + 5] = 86;
+    out[op + 6] = 65; out[op + 7] = 76; out[op + 8] = 73;
+    out[op + 9] = 68; out[op + 10] = 10;
+    op += 11;
+    continue;
+  }
+  const cc1 = f;
+  const v1 = f - 55;
+
+  // --- check digits (positions 3 and 4) ---
+  while (i < n && buf[i] === 32) i++;
+  let d2 = -999;
+  if (i < n && buf[i] !== 10) d2 = buf[i++] - 48;
+  if ((d2 >>> 0) >= 10) {
+    // Missing or non-digit check digit: CC INVALID, skip rest of line
+    // (unless we are already sitting on the LF / EOF).
+    if (d2 !== -999) {
+      const nl = buf.indexOf(10, i);
+      i = nl === -1 ? n : nl + 1;
+    } else if (i < n) {
+      i++; // consume LF
+    }
+    out[op] = cc0; out[op + 1] = cc1; out[op + 2] = 32;
+    out[op + 3] = 73; out[op + 4] = 78; out[op + 5] = 86;
+    out[op + 6] = 65; out[op + 7] = 76; out[op + 8] = 73;
+    out[op + 9] = 68; out[op + 10] = 10;
+    op += 11;
+    continue;
+  }
+  while (i < n && buf[i] === 32) i++;
+  let d3 = -999;
+  if (i < n && buf[i] !== 10) d3 = buf[i++] - 48;
+  if ((d3 >>> 0) >= 10) {
+    if (d3 !== -999) {
+      const nl = buf.indexOf(10, i);
+      i = nl === -1 ? n : nl + 1;
+    } else if (i < n) {
+      i++;
+    }
+    out[op] = cc0; out[op + 1] = cc1; out[op + 2] = 32;
+    out[op + 3] = 73; out[op + 4] = 78; out[op + 5] = 86;
+    out[op + 6] = 65; out[op + 7] = 76; out[op + 8] = 73;
+    out[op + 9] = 68; out[op + 10] = 10;
+    op += 11;
+    continue;
+  }
+
+  // --- account part: validate + deferred quad-digit mod-97 ---
+  // Rearranged order is (account part) followed by (first 4 chars), so
+  // feed the account part now and append the first four at end of line.
+  let count = 4;
+  let rem = 0;
+  let chunk = 0;
+  let q = 0; // expanded digits currently held in chunk (0..3 between chars)
+  let bad = false;
+  while (i < n) {
+    const b = buf[i++];
+    if (b <= 32) {
+      if (b === 10) break;
+      if (b === 32) continue;
+      bad = true; // any other control byte is not [A-Z0-9]
+      const nl = buf.indexOf(10, i);
+      i = nl === -1 ? n : nl + 1;
+      break;
+    }
+    if (++count > 34) {
+      bad = true;
+      const nl = buf.indexOf(10, i);
+      i = nl === -1 ? n : nl + 1;
+      break;
+    }
+    const d = b - 48;
+    if ((d >>> 0) < 10) {
+      chunk = chunk * 10 + d;
+      if (++q === 4) {
+        rem = (rem * 10000 + chunk) % 97;
+        chunk = 0;
+        q = 0;
+      }
+      continue;
+    }
+    f = b & 223;
+    if (((f - 65) >>> 0) < 26) {
+      chunk = chunk * 100 + (f - 55);
+      q += 2;
+      if (q === 4) {
+        rem = (rem * 10000 + chunk) % 97;
+        chunk = 0;
+        q = 0;
+      } else if (q === 5) {
+        rem = (rem * 100000 + chunk) % 97;
+        chunk = 0;
+        q = 0;
+      }
+      continue;
+    }
+    bad = true;
+    const nl = buf.indexOf(10, i);
+    i = nl === -1 ? n : nl + 1;
+    break;
+  }
+
+  let valid = false;
+  if (!bad && count >= 15) {
+    if (q === 1) rem = (rem * 10 + chunk) % 97;
+    else if (q === 2) rem = (rem * 100 + chunk) % 97;
+    else if (q === 3) rem = (rem * 1000 + chunk) % 97;
+    // Append first four chars: letter, letter, digit, digit = 6 digits.
+    rem = (rem * 1000000 + ((v0 * 100 + v1) * 10 + d2) * 10 + d3) % 97;
+    valid = rem === 1;
+  }
+
+  out[op] = cc0; out[op + 1] = cc1; out[op + 2] = 32;
+  if (valid) {
+    out[op + 3] = 86; out[op + 4] = 65; out[op + 5] = 76;
+    out[op + 6] = 73; out[op + 7] = 68; out[op + 8] = 10;
+    op += 9;
+  } else {
+    out[op + 3] = 73; out[op + 4] = 78; out[op + 5] = 86;
+    out[op + 6] = 65; out[op + 7] = 76; out[op + 8] = 73;
+    out[op + 9] = 68; out[op + 10] = 10;
+    op += 11;
+  }
 }
 
-writeFileSync('/output/' + name.slice(0, -2) + 'out', mem.subarray(OUT, OUT + len));
+writeFileSync('/output/' + name.slice(0, -3) + '.out', out.subarray(0, op));
